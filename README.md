@@ -3,7 +3,7 @@
 Live stock and crypto prices with up or down arrows and charts, sized for the r1 screen (240x282).
 Plain HTML, CSS and JavaScript: no build step, API key or account.
 
-Stocks come from CNBC's public quote feed (refreshed every 30 seconds) and coins from [CoinGecko](https://www.coingecko.com) (every 60 seconds).
+Stocks come from [Kraken](https://www.kraken.com)'s public price API (refreshed every 30 seconds) and coins from [CoinGecko](https://www.coingecko.com) (every 60 seconds).
 
 ## Controls
 
@@ -27,6 +27,7 @@ Run `python -m http.server 8125` in this folder, then open http://localhost:8125
 
 ## Limits
 
-- Stocks compare with the previous close; coins compare with 24 hours ago.
-- CNBC's feed is unofficial, so it could change or stop without notice.
+- Up or down compares with 24 hours ago, for both stocks and coins.
+- Stock prices are for Kraken's tokenized shares. They trade around the clock and track the real share price closely, but not exactly.
+- About 180 US stocks and funds are covered. There are no indexes, but SPY follows the S&P 500.
 - CoinGecko's free limit is low. When it is reached, the last prices stay on screen and the list says "Crypto delayed".

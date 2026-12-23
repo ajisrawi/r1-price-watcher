@@ -6,7 +6,7 @@ const ROW = 48, STOCK_MS = 30000, COIN_MS = 60000; // CoinGecko's free limit is 
 /* ---------- Saved data: r1 creationStorage when present, else localStorage ---------- */
 // An item is { k: 's' (stock) or 'c' (coin), id, sym, name }
 let items = [
-  { k: 's', id: '.SPX', sym: 'S&P 500', name: 'S&P 500 Index' },
+  { k: 's', id: 'SPY', sym: 'SPY', name: 'S&P 500 ETF' },
   { k: 'c', id: 'bitcoin', sym: 'BTC', name: 'Bitcoin' },
   { k: 's', id: 'AAPL', sym: 'AAPL', name: 'Apple' },
   { k: 's', id: 'NVDA', sym: 'NVDA', name: 'NVIDIA' },
@@ -14,7 +14,7 @@ let items = [
   { k: 'c', id: 'ethereum', sym: 'ETH', name: 'Ethereum' },
   { k: 'c', id: 'solana', sym: 'SOL', name: 'Solana' },
 ];
-let quotes = {}; // key -> { price, change, pct, cur, index, at, ext? }
+let quotes = {}; // key -> { price, change, pct, at }
 const key = (it) => it.k + ':' + it.id;
 const pack = (v) => btoa(unescape(encodeURIComponent(JSON.stringify(v))));
 const unpack = (s) => JSON.parse(decodeURIComponent(escape(atob(s))));
@@ -31,7 +31,7 @@ function save() {
   try { Promise.resolve(window.creationStorage?.plain.setItem('prices', raw)).catch(() => {}); } catch {}
 }
 
-/* ---------- Data: CNBC for stocks, CoinGecko for coins ---------- */
+/* ---------- Data: Kraken's tokenized stocks (they track the share price), CoinGecko for coins ---------- */
 async function getJson(url) {
   const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 12000);
   try {
@@ -40,35 +40,45 @@ async function getJson(url) {
     return await res.json();
   } finally { clearTimeout(timer); }
 }
-// CNBC now and then refuses a single request, so ask once more past any cache.
-async function cnbc(url) {
-  try { return await getJson(url); } catch {
-    await new Promise((r) => setTimeout(r, 1000));
-    return getJson(`${url}&_=${Date.now()}`);
-  }
-}
 const GECKO = 'https://api.coingecko.com/api/v3/';
-const num = (s) => parseFloat(String(s ?? '').replace(/[,%+]/g, '')); // "UNCH" gives NaN
+const KRAKEN = 'https://api.kraken.com/0/public/';
+const pair = (id) => `${id}xUSD`;
+// Hourly prices for the past 30 days: "24 hours ago" stays inside them for a day, so they are fetched rarely.
+const hourly = new Map();
+async function candles(id, minutes) { // -> [[ms, close], ...]
+  const data = await getJson(`${KRAKEN}OHLC?asset_class=tokenized_asset&interval=${minutes}&pair=${encodeURIComponent(pair(id))}`);
+  const rows = data.result?.[pair(id)];
+  if (!rows) throw new Error('no candles');
+  return rows.map((r) => [r[0] * 1000, +r[4]]);
+}
+async function getHourly(id) {
+  const hit = hourly.get(id);
+  if (hit && Date.now() - hit.at < 12 * 36e5) return hit.rows;
+  const rows = await candles(id, 60);
+  hourly.set(id, { at: Date.now(), rows });
+  return rows;
+}
 async function fetchStocks(list) {
-  const syms = encodeURIComponent(list.map((i) => i.id).join('|'));
-  const data = await cnbc(`https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=${syms}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json`);
-  const rows = data.FormattedQuoteResult?.FormattedQuote;
-  if (!rows) throw new Error('no quotes');
-  for (const r of [].concat(rows)) {
-    const price = num(r.last);
-    if (!Number.isFinite(price)) continue;
-    const x = r.ExtendedMktQuote, extPrice = num(x?.last);
-    quotes['s:' + r.symbol] = {
-      price, change: num(r.change) || 0, pct: num(r.change_pct) || 0, cur: r.currencyCode, index: r.type === 'INDEX', at: Date.now(),
-      ext: Number.isFinite(extPrice) ? { label: x.type === 'PRE_MKT' ? 'Pre-market' : 'After hours', price: extPrice, pct: num(x.change_pct) || 0 } : null,
-    };
+  const data = await getJson(`${KRAKEN}Ticker?asset_class=tokenized_asset&pair=${encodeURIComponent(list.map((i) => pair(i.id)).join(','))}`);
+  if (!data.result) throw new Error('no quotes');
+  let failed = 0;
+  for (const { id } of list) {
+    const price = +data.result[pair(id)]?.c[0];
+    if (!price) continue;
+    try {
+      const rows = await getHourly(id), dayAgo = Date.now() - 864e5;
+      // A candle is stamped with its start, so the one that ended by then started an hour earlier.
+      const old = (rows.filter((r) => r[0] + 36e5 <= dayAgo).at(-1) || rows[0])[1];
+      quotes['s:' + id] = { price, change: price - old, pct: (price / old - 1) * 100, at: Date.now() };
+    } catch { failed++; }
   }
+  if (failed) throw new Error('some stocks failed');
 }
 async function fetchCoins(list) {
   const rows = await getJson(`${GECKO}coins/markets?vs_currency=usd&per_page=250&ids=${encodeURIComponent(list.map((i) => i.id).join(','))}`);
   for (const r of rows) {
     if (r.current_price == null) continue;
-    quotes['c:' + r.id] = { price: r.current_price, change: r.price_change_24h || 0, pct: r.price_change_percentage_24h || 0, cur: 'USD', at: Date.now() };
+    quotes['c:' + r.id] = { price: r.current_price, change: r.price_change_24h || 0, pct: r.price_change_percentage_24h || 0, at: Date.now() };
   }
 }
 const feeds = {
@@ -110,28 +120,16 @@ async function cached(url, get = getJson) {
 }
 async function history(it, r) { // -> array of prices, oldest first
   if (it.k === 'c') return (await cached(`${GECKO}coins/${encodeURIComponent(it.id)}/market_chart?vs_currency=usd&days=${r.days}`)).prices.map((p) => p[1]);
-  // CNBC's "1M" file holds a year of daily prices, so it serves both long ranges.
-  const file = r.days === 1 ? '1D' : r.days === 7 ? '5D' : '1M';
-  const data = await cached(`https://ts-api.cnbc.com/harmony/app/charts/${file}.json?symbol=${encodeURIComponent(it.id)}`, cnbc);
-  let bars = data.barData?.priceBars || [];
-  if (r.days <= 7 && !/[-@=]/.test(it.id)) { // US listings: regular hours only
-    const day = bars.filter((b) => { const t = b.tradeTime.slice(8, 12); return t >= '0930' && t <= '1600'; });
-    if (day.length) bars = day;
-  }
-  if (r.days === 1) { const last = bars.at(-1)?.tradeTime.slice(0, 8); bars = bars.filter((b) => b.tradeTime.startsWith(last)); }
-  else bars = bars.filter((b) => b.tradeTimeinMills >= Date.now() - (r.days + 1) * 864e5);
-  return bars.map((b) => num(b.close)).filter(Number.isFinite);
+  const rows = await cached(`stock ${it.id} ${r.id}`, () => candles(it.id, r.days === 1 ? 15 : r.days === 365 ? 1440 : 60));
+  return rows.filter((x) => x[0] >= Date.now() - r.days * 864e5).map((x) => x[1]);
 }
 
 /* ---------- Formatting ---------- */
-function money(v, q) {
+function money(v) {
   const n = Math.abs(v);
   const opt = n >= 1 || n === 0 ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : { minimumFractionDigits: 2, maximumSignificantDigits: 4 };
   if (n < 1 && n > 0) delete opt.minimumFractionDigits;
-  if (q.index || !q.cur) return v.toLocaleString('en-US', opt);
-  // Codes like "GBp" mean pence, so only plain ISO codes get a currency sign.
-  if (/^[A-Z]{3}$/.test(q.cur)) try { return v.toLocaleString('en-US', { ...opt, style: 'currency', currency: q.cur }); } catch {}
-  return `${v.toLocaleString('en-US', opt)} ${q.cur}`;
+  return v.toLocaleString('en-US', { ...opt, style: 'currency', currency: 'USD' });
 }
 const dir = (n) => (n > 0 ? 'up' : n < 0 ? 'down' : 'flat');
 const ARROW = { up: '▲', down: '▼', flat: '–' };
@@ -169,7 +167,7 @@ function render(keepScroll) {
     if (searching) { const r = el('span'); r.append(el('small', it.k === 'c' ? 'Crypto' : it.type)); b.append(r); }
     else {
       const r = el('span');
-      r.append(el('b', q ? money(q.price, q) : '…'), el('small', q ? pctText(q.pct) : '', q && dir(q.pct)));
+      r.append(el('b', q ? money(q.price) : '…'), el('small', q ? pctText(q.pct) : '', q && dir(q.pct)));
       b.append(r);
     }
     b.onclick = () => { select(i); openItem(it); };
@@ -205,7 +203,14 @@ function openSearch() {
   show();
   $('q').focus();
 }
-let searchTimer, searchToken = 0;
+let searchTimer, searchToken = 0, tickers = null;
+async function getTickers() {
+  if (!tickers) {
+    const pairs = Object.keys((await getJson(`${KRAKEN}AssetPairs?aclass_base=tokenized_asset`)).result);
+    tickers = pairs.filter((p) => p.endsWith('xUSD')).map((p) => p.slice(0, -4)); // e.g. AAPLxUSD
+  }
+  return tickers;
+}
 $('q').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 700); });
 $('searchForm').addEventListener('submit', (e) => { e.preventDefault(); $('q').blur(); runSearch(); });
 async function runSearch() {
@@ -215,15 +220,15 @@ async function runSearch() {
   results = []; searchMsg = 'Searching…'; render();
   const q = encodeURIComponent(t);
   const [s, c] = await Promise.allSettled([
-    cnbc(`https://symlookup.cnbc.com/symservice/symlookup.do?prefix=${q}&partnerid=20064&pgok=1&pgsize=12&output=json`),
+    getTickers(),
     getJson(`${GECKO}search?query=${q}`),
   ]);
   if (mine !== searchToken || !searching || viewing) return;
-  const TYPES = { STOCK: 'Stock', ETF: 'ETF', INDEX: 'Index' };
-  const stocks = (s.value || []).filter((r) => r.symbolName).map((r) => ({ k: 's', id: r.symbolName, sym: r.symbolName, name: r.companyName, type: TYPES[r.issueType] || 'Other' }));
+  const low = t.toLowerCase();
+  const stocks = (s.value || []).map((id) => ({ k: 's', id, sym: id, name: NAMES[id] || 'US stock or fund', type: 'Stock' }))
+    .filter((r) => r.sym.toLowerCase().startsWith(low) || (NAMES[r.id] || '').toLowerCase().includes(low)).slice(0, 12);
   const coins = (c.value?.coins || []).slice(0, 6).map((r) => ({ k: 'c', id: r.id, sym: r.symbol, name: r.name, rank: r.market_cap_rank || 1e9 }));
   // An exact name or ticker match goes first; large coins beat look-alike tickers.
-  const low = t.toLowerCase();
   const score = (r) => (r.sym.toLowerCase() === low || r.name.toLowerCase() === low ? (r.k === 'c' && r.rank <= 50 ? -1 : r.k === 's' || r.rank <= 200 ? 0 : 2) : r.k === 's' ? 1 : r.rank <= 200 ? 1 : 3);
   results = [...stocks, ...coins].map((r, i) => [score(r), i, r]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((x) => x[2]);
   searchMsg = s.status === 'rejected' && c.status === 'rejected' ? "Can't search right now. Check your connection." : `Nothing matches “${t}”.`;
@@ -251,22 +256,22 @@ function drawDetail() {
   $('title').textContent = it.sym;
   $('dName').textContent = it.name;
   $('watch').setAttribute('aria-pressed', isWatched(it));
-  const price = q ? money(q.price, q) : feeds[it.k].bad ? 'No price' : '…';
+  const price = q ? money(q.price) : feeds[it.k].bad ? 'No price' : '…';
   $('dPrice').textContent = price;
   $('dPrice').classList.toggle('long', price.length > 11);
   const move = $('dMove');
   move.textContent = ''; $('dNote').textContent = '';
   if (q) {
-    let change = q.change, pct = q.pct, says = it.k === 'c' ? '24 hours' : 'today';
+    let change = q.change, pct = q.pct, says = '24 hours';
     if (r.days > 1) {
       if (points?.length) { change = q.price - points[0]; pct = (change / points[0]) * 100; says = r.says; } else change = null;
     }
     if (change !== null) {
       move.className = dir(pct);
-      move.append(`${ARROW[dir(pct)]} ${money(Math.abs(change), q)} (${Math.abs(pct).toFixed(2)}%) `, el('i', says));
+      move.append(`${ARROW[dir(pct)]} ${money(Math.abs(change))} (${Math.abs(pct).toFixed(2)}%) `, el('i', says));
     }
     $('dNote').textContent = feeds[it.k].bad ? `Can't update. Price from ${clock(q.at)}`
-      : q.ext ? `${q.ext.label} ${money(q.ext.price, q)} ${pctText(q.ext.pct)}` : `Updated ${clock(q.at)}`;
+      : `${it.k === 's' ? 'Kraken' : 'CoinGecko'}, updated ${clock(q.at)}`;
   }
   for (const b of $('ranges').children) b.setAttribute('aria-pressed', b.textContent === r.id);
   paint();
